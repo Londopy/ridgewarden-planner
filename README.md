@@ -17,22 +17,24 @@ It needs a [ridgewarden](https://github.com/Londopy/ridgewarden) core running on
 
 - A map of the mesh drawn from each node's reported position, with single points of failure marked. It is plain SVG with links in it, so it works in any browser without JavaScript and without map tiles from the internet.
 - Single points of failure, worst first: "Losing Ridge cuts Valley and Harbor off from Shack. 1 service becomes unreachable from Shack: Harbor Camera."
-- **What if**: click sites and links on the map, or tick them in the form, to take any combination out. The report says who loses contact with this site, which of them can still reach each other, which services become unreachable, already were, or can't be placed on a site, and how many copies of the replicated chat ([ridgewarden-failover](https://github.com/Londopy/ridgewarden-failover)) stay reachable.
-- **Predictions**: ITM point-to-point over terrain profiles, a Rust port of NTIA's reference code, checked against NTIA's own example cases. Paths under 1 km, below ITM's range, use free-space loss and say so.
+- **What if**: click sites and links on the map, or tick them in the form, to take any combination out. The report says who loses contact with this site, which of them can still reach each other, which sites stay reachable but over a much worse route (end-to-end delivery down by 10 points or more, or two more hops), which services become unreachable, already were, or can't be placed on a site, and how many copies of the replicated chat ([ridgewarden-failover](https://github.com/Londopy/ridgewarden-failover)) stay reachable.
+- **Resilience**: how many link failures it takes to cut each site off. The count is of independent paths, which share no link but may pass through the same site; site failures are covered by the single points of failure and What if. Every link is weighted by -ln of its link quality, so the lightest route is the most reliable one and its weight gives the chance a packet gets through end to end. A link with no quality reading counts as 90%, and none counts as less than 1%. Link-disjoint paths from here to each site are counted with a max flow, which also gives the smallest set of links whose loss together cuts the site off, and so the pairs of links that only cut sites off together. The mesh's own edge connectivity says how many link failures it takes to split it.
+- **Predictions**: ITM point-to-point over terrain profiles, a Rust port of NTIA's reference code, checked against four of NTIA's five published example cases (the first case's 3680-point profile isn't copied into the tests). Paths under 1 km, below ITM's range, use free-space loss and say so.
 - **Calibration**: every RF link the mesh reports is predicted and compared with the signal level its two ends measured over the last week. The median difference is the correction for new paths, per configured region where there are enough links, and the spread between links is the error bar: "SNR 18 dB +/- 4, calibrated on 6 links (300 samples)". The Links page shows by how much calibration shrinks the error, predicting each link from the others only.
 - **Candidates**: each candidate site (a name, a position and the existing sites it could link to) is scored by the sites it protects, meaning no single site or link failure could cut them off any more, and by the single points of failure it removes. Each proposed link is predicted and corrected; a link predicted below the workable SNR isn't counted. Filter by access, power, lease and owner. Candidates come from the config, or try one in the form.
 - **Hilltops**: searches the terrain around the mesh for high points, links each to every site in reach that predicts workable, and ranks them like candidates.
-- **Terrain** from SRTM-format `.hgt` tiles (gzipped or not), imported once at any site and shared with every other site over the mesh through the core's blob store, only to the sites whose area they cover.
+- **Terrain** from SRTM-format `.hgt` tiles (gzipped or not), downloaded or imported once at any site with internet and shared with every other site over the mesh through the core's blob store, only to the sites whose area they cover. `terrain fetch` works out which tiles the mesh needs and downloads them from the free terrain tiles on AWS, with retries that resume a broken download, a size cap and a pause between tiles.
 - **Predictions for Link Doctor**: each measured RF link's predicted SNR, corrected by the other links only, is published as a `planner.prediction` event so Link Doctor can show predicted against measured on its link pages. A link is published again only when its prediction moves by more than 1 dB, or once a day.
-- **PDF report** for grant applications and meetings: the mesh, a map, every single point of failure, prediction accuracy and the candidates ranked.
+- **Report** for grant applications and meetings, as a PDF (`/report.pdf`) or plain text (`/report.txt`, or `ridgewarden-planner report` in a terminal): the mesh, a map in the PDF, every single point of failure, how many link failures it takes to cut each site off, prediction accuracy and the candidates ranked.
 - **GeoJSON** export of sites, links (with state, SNR, how far the prediction was off, and whether each is a single point of failure) and candidates with their proposed links.
 - Says "partial picture" when some sites' links aren't visible, rather than guessing. Turn on the core's `[crawl]` to fill in links between sites without a core.
-- `/api/whatif?site=<node>&link=<a>|<b>` returns a what-if report as JSON.
+- `/api/whatif?site=<node>&link=<a>|<b>` returns a what-if report as JSON, degraded routes included.
 
 ## Limits
 
-- Fetching terrain from the internet is not built in: download the tiles yourself (see Terrain below) and import them. Fetching needs an HTTPS client the app doesn't have yet.
-- No cross-check against the Signal-Server fork of ITM; the port is checked against NTIA's published example cases instead.
+- Not tested on a real mesh: everything here was run against the ridgewarden simulator and synthetic terrain (simulated), so the predictions and calibration have not met real radios yet.
+- No cross-check against the Signal-Server fork of ITM; the port is checked against four of NTIA's five published example cases instead.
+- Resilience counts link failures; site failures are covered by the single points of failure and the what-if. The pairs list shows one smallest cut per site, so another pair that cuts the same site off may exist.
 - Predictions use the transmit power, antenna gains and heights in the config. Calibration corrects them on average; per-site values make each link better.
 - Whether a backbone team used the planner to choose a site, a success measure in the spec, isn't something software can record.
 
@@ -59,6 +61,13 @@ ridgewarden-planner run  --config /etc/ridgewarden/planner.toml
 
 The page is on `http://<pi>:8794/`. Add it to the core's dashboard with an `[[app]]` entry in `ridgewarden.toml`.
 
+The report in a terminal, or as a PDF file, from the running service's data (read-only):
+
+```sh
+sudo -u ridgewarden-planner ridgewarden-planner --config /etc/ridgewarden/planner.toml report
+sudo -u ridgewarden-planner ridgewarden-planner --config /etc/ridgewarden/planner.toml report --pdf /tmp/mesh-plan.pdf
+```
+
 The planner sees the links of every site that runs a core, plus any node the core crawls. For a whole-mesh picture, turn on `[crawl]` with `follow_links = true` in one core's config (agree the polling load with the node owners first). The map and the predictions need each node's location set in its AREDN settings; sites without one are listed under the map and still count everywhere else.
 
 ### Terrain
@@ -69,10 +78,21 @@ Predictions need 1 by 1 degree elevation tiles covering the mesh, in the SRTM `.
 - Copernicus GLO-30, converted. Its tiles are 3600 samples a side and the SRTM format needs 3601, so resample while converting: `gdal_translate -of SRTMHGT -outsize 3601 3601 Copernicus_DSM_COG_10_N35_00_W121_00_DEM.tif N35W121.hgt`.
 - The public terrain tiles on AWS (`elevation-tiles-prod`, `skadi` folder), already gzipped `.hgt`. Near the coast they carry sea-floor depths; anything deeper than 100 m is read as sea level.
 
-The Terrain page lists the tiles this mesh needs. At any one site with internet, as the service's user so the files stay readable to it:
+The Terrain page lists the tiles this mesh needs. At any one site with internet, as the service's user so the files keep the right owner:
 
 ```sh
-sudo -u ridgewarden ridgewarden-planner --config /etc/ridgewarden/planner.toml terrain import N35W121.hgt.gz N35W122.hgt.gz
+sudo -u ridgewarden-planner ridgewarden-planner --config /etc/ridgewarden/planner.toml terrain fetch --dry-run
+sudo -u ridgewarden-planner ridgewarden-planner --config /etc/ridgewarden/planner.toml terrain fetch
+```
+
+`terrain fetch` takes the area from the positions the running service has seen, plus the candidates, grown by `margin_km`, and skips tiles that are already here. It also skips tiles another site has shared, but only when this site will take them: `fetch_shared` is on and the core's token is readable to whoever runs the command. `--tile N35W121` fetches named tiles instead. Downloads go one at a time, two seconds apart, with up to four tries that resume where a broken download stopped, and at most `max_fetch` tiles per run. Each tile is reported as it finishes. A 404 means the source has no file at that address, usually a wrong `source` setting, and counts as a failure; after three tiles in a row that can't reach the source at all, the rest are skipped. A tile downloaded here whose share with the other sites failed is offered again by the service. To have one site keep the mesh covered as it grows, set `fetch = true` under `[terrain]` there: it checks every 6 hours, and holds off while the mesh needs more than `max_tiles` tiles (40), which usually means a site reports a position far from the rest. Tiles that keep failing go to the back of the queue. Nothing is downloaded unless you run the command or set that.
+
+The default source is the Mapzen terrain tiles on AWS (`https://s3.amazonaws.com/elevation-tiles-prod/skadi/N35/N35W121.hgt.gz`), free and without an account. They are built from public datasets that ask for credit, for the US "3DEP data courtesy of the U.S. Geological Survey"; see [the tiles' attribution list](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
+
+Tiles you downloaded yourself go in with `terrain import`:
+
+```sh
+sudo -u ridgewarden-planner ridgewarden-planner --config /etc/ridgewarden/planner.toml terrain import N35W121.hgt.gz N35W122.hgt.gz
 ```
 
 Each tile is checked (size, byte order, voids), stored, and offered to every other site through the core's blob store at low priority. Other planners fetch the tiles that cover their own mesh within a few sync rounds. `ridgewarden-planner terrain list` shows what is on disk.
@@ -102,6 +122,10 @@ fresh_s = 960       # link data older than this is stale; a few poll or crawl ro
 share = true        # offer tiles imported here to every other site
 fetch_shared = true # take tiles other sites shared, when they cover this mesh
 margin_km = 20      # how far around the sites and candidates terrain is wanted
+fetch = false       # download missing tiles every 6 hours; for one site with internet
+source = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{dir}/{name}.hgt.gz"
+max_fetch = 30      # most tiles fetched in one go
+max_tiles = 40      # the scheduled fetch stops if the mesh needs more than this
 
 [radio]
 band_mhz = 5800

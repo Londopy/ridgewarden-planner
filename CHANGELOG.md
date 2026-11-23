@@ -4,6 +4,17 @@ All notable changes to ridgewarden-planner are listed here. The format follows [
 
 ## [Unreleased]
 
+### Added
+
+- `terrain fetch` downloads the terrain tiles the mesh needs from the free terrain tiles on AWS (or any source set in `[terrain] source`), checks each one, and shares it with the other sites over the mesh. Downloads go one at a time with a pause, retry and resume a broken or short download (checked against the server's ETag so two versions are never spliced), and are capped in size, number and time per try. `--dry-run` shows what would be fetched; `--tile` names tiles. Each tile is reported as it finishes, and a run stops trying after three tiles in a row can't reach the source.
+- Tiles on disk that never reached the mesh, such as a download whose share failed, are offered again by the service. A shared copy that turned out unusable, or one this site doesn't take (`fetch_shared = false`, or no core token), doesn't stop it fetching the tile itself.
+- Service names from other stations lose control, zero-width, text-direction and tag characters before they reach a page, a report or a terminal.
+- Messages, errors, the dry run and the Terrain page show a tile source's URL without its user name, password, query string or fragment, which may carry a key.
+- `[terrain] fetch = true` lets one site with internet fetch missing tiles every 6 hours. Nothing is downloaded unless it is set or the command is run. It holds off while the mesh needs more than `max_tiles` tiles (40), and the Terrain page says so; tiles that keep failing go to the back of the queue.
+- A Resilience page: links weighted by -ln of their link quality, the most reliable route to each site with its end-to-end delivery chance, link-disjoint paths counted by max flow, the smallest cut for each site, the pairs of links that only cut sites off together, and the mesh's edge connectivity.
+- The what-if report names sites that stay reachable over a much worse route, with the before and after delivery and hops, also in `/api/whatif`.
+- The report as plain text: `/report.txt`, and `ridgewarden-planner report` (or `report --pdf FILE`) in a terminal.
+
 ## [0.1.0] - 2026-11-20
 
 ### Added
