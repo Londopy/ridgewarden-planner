@@ -16,8 +16,9 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::config::{Config, TerrainCfg};
 use crate::net::{Net, Pos};
-use crate::terrain::{Terrain, parse_name, tile_name, tiles_around};
+use crate::terrain::{Terrain, parse_name, scratch_name, tile_name, tiles_around};
 
 pub const TILE: &str = "planner.terrain";
 /// Blobs fetch lowest number first; most files are 5, so tiles wait behind them.
@@ -101,6 +102,36 @@ pub fn shared(conn: &Connection) -> Result<BTreeMap<(i32, i32), SharedTile>> {
     Ok(out)
 }
 
+/// Shared tiles that will really arrive here, which fetching from the internet can skip.
+/// None arrive unless this site takes shared tiles and has the core token to ask for
+/// them, and a copy that turned out unusable never does.
+pub fn arriving(
+    conn: &Connection,
+    cfg: &TerrainCfg,
+    can_write: bool,
+    bad: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<(i32, i32), SharedTile>> {
+    if !(cfg.fetch_shared && can_write) {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = shared(conn)?;
+    out.retain(|_, t| !bad(&t.root));
+    Ok(out)
+}
+
+/// Tiles the mesh needs that are on this site's disk but nobody has offered to the mesh,
+/// such as a download whose share failed.
+pub fn unshared(
+    need: &BTreeSet<(i32, i32)>,
+    terrain: &Terrain,
+    shared: &BTreeMap<(i32, i32), SharedTile>,
+) -> Vec<(i32, i32)> {
+    need.iter()
+        .filter(|t| terrain.has(t.0, t.1) && !shared.contains_key(t))
+        .copied()
+        .collect()
+}
+
 /// Give a tile on this site's disk to every other site.
 pub async fn offer(
     core: &CoreClient,
@@ -110,7 +141,7 @@ pub async fn offer(
 ) -> Result<String> {
     let name = tile_name(lat, lon);
     let src = terrain.path_of(lat, lon);
-    let file = format!("planner-{name}.hgt");
+    let file = scratch_name(&format!("planner-{name}"), "hgt");
     let imports = core_data_dir.join("imports");
     let dst = imports.join(&file);
     std::fs::create_dir_all(&imports)
@@ -139,20 +170,20 @@ pub async fn offer(
 }
 
 /// Tiles this mesh needs: around every located site and candidate.
-pub fn needed(app: &App, net: &Net) -> BTreeSet<(i32, i32)> {
-    let mut pts: Vec<Pos> = net.pos.values().copied().collect();
-    pts.extend(app.cfg.candidates.iter().map(|c| Pos {
+pub fn needed(cfg: &Config, located: &BTreeMap<String, Pos>) -> BTreeSet<(i32, i32)> {
+    let mut pts: Vec<Pos> = located.values().copied().collect();
+    pts.extend(cfg.candidates.iter().map(|c| Pos {
         lat: c.lat,
         lon: c.lon,
     }));
-    tiles_around(&pts, app.cfg.terrain.margin_km)
+    tiles_around(&pts, cfg.terrain.margin_km)
 }
 
 /// Ask the core for shared tiles this mesh needs and copy in those that have arrived.
 /// Returns how many tiles were added. A tile that turns out bad is not tried again until
 /// the planner restarts.
 pub async fn fetch_round(app: &App, net: &Net) -> Result<usize> {
-    let need = needed(app, net);
+    let need = needed(&app.cfg, &net.pos);
     let want: Vec<((i32, i32), SharedTile)> = shared(&app.db())?
         .into_iter()
         .filter(|(c, t)| !app.terrain.has(c.0, c.1) && need.contains(c) && !app.is_bad(&t.root))
@@ -171,7 +202,7 @@ pub async fn fetch_round(app: &App, net: &Net) -> Result<usize> {
         }
         let path = match app
             .core
-            .blob_export(&t.root, &format!("planner-{name}.hgt"))
+            .blob_export(&t.root, &scratch_name(&format!("planner-{name}"), "hgt"))
             .await
         {
             Ok(p) => p,
@@ -217,6 +248,55 @@ mod tests {
     use super::*;
     use crate::net::tests::NOW;
     use ridgewarden_client::mesh::testing::Fake;
+
+    fn tile(root: char) -> SharedTile {
+        SharedTile {
+            root: root.to_string().repeat(64),
+            size: 1,
+            call: "N0CALL".into(),
+        }
+    }
+
+    #[test]
+    fn only_usable_copies_count_as_arriving_and_only_when_taken() {
+        let mut l = Fake::new(vec![Box::new(Shared)]);
+        for (name, c) in [("N35W121", 'a'), ("N36W121", 'b')] {
+            l.add(
+                TILE,
+                json!({"name": name, "root": c.to_string().repeat(64), "size": 10}),
+                NOW,
+            );
+        }
+        let cfg = TerrainCfg::default();
+        let bad = |root: &str| root.starts_with('b');
+        let got = arriving(&l.conn, &cfg, true, bad).unwrap();
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![(35, -121)]);
+        assert!(
+            arriving(&l.conn, &cfg, false, |_| false)
+                .unwrap()
+                .is_empty(),
+            "without the token a site can't ask for shared tiles, so it must fetch them itself"
+        );
+        let off = TerrainCfg {
+            fetch_shared: false,
+            ..cfg
+        };
+        assert!(arriving(&l.conn, &off, true, |_| false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tiles_here_that_nobody_offered_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let terrain = Terrain::new(dir.path());
+        for lat in [35, 36] {
+            terrain
+                .store(lat, -121, &crate::terrain::tests::synthetic(|_, _| 10))
+                .unwrap();
+        }
+        let need: BTreeSet<(i32, i32)> = [(35, -121), (36, -121), (37, -121)].into();
+        let shared: BTreeMap<(i32, i32), SharedTile> = [((35, -121), tile('a'))].into();
+        assert_eq!(unshared(&need, &terrain, &shared), vec![(36, -121)]);
+    }
 
     #[test]
     fn announcements_are_checked_and_the_newest_wins() {

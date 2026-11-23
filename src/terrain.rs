@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -289,12 +290,20 @@ impl Terrain {
         Tile::parse(lat, lon, &raw)?;
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path_of(lat, lon);
-        let tmp = path.with_extension("part");
+        let tmp = self.dir.join(scratch_name(&tile_name(lat, lon), "part"));
         std::fs::write(&tmp, &raw).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &path)?;
         self.reload();
         Ok(())
     }
+}
+
+/// A file name no other call in this or another planner process is using, so two
+/// downloads or shares of one tile at once can't write over each other's file.
+pub fn scratch_name(stem: &str, ext: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{stem}.{}-{n}.{ext}", std::process::id())
 }
 
 /// The point a fraction `f` of the way along the great circle from `a` to `b`.

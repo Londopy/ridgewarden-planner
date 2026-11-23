@@ -1257,6 +1257,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "reqwest",
  "ridgewarden-client",
  "ridgewarden-linkdoctor",
  "rusqlite",

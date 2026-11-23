@@ -60,6 +60,19 @@ pub struct TerrainCfg {
     /// how far around the sites and candidates terrain is wanted
     #[serde(default = "d_margin")]
     pub margin_km: f64,
+    /// download missing tiles from `source` on a schedule; for one site with internet
+    #[serde(default)]
+    pub fetch: bool,
+    /// where tiles come from: {dir} is like N35 and {name} like N35W121
+    #[serde(default = "d_source")]
+    pub source: String,
+    /// at most this many downloads in one go, so a wrong position can't start hundreds
+    #[serde(default = "d_max_fetch")]
+    pub max_fetch: usize,
+    /// the scheduled fetch does nothing while the mesh needs more tiles than this, which
+    /// usually means one site reports a position far from the rest
+    #[serde(default = "d_max_tiles")]
+    pub max_tiles: usize,
 }
 
 impl Default for TerrainCfg {
@@ -68,6 +81,10 @@ impl Default for TerrainCfg {
             share: true,
             fetch_shared: true,
             margin_km: d_margin(),
+            fetch: false,
+            source: d_source(),
+            max_fetch: d_max_fetch(),
+            max_tiles: d_max_tiles(),
         }
     }
 }
@@ -474,6 +491,15 @@ fn d_fresh() -> u64 {
 fn d_margin() -> f64 {
     20.0
 }
+fn d_source() -> String {
+    "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{dir}/{name}.hgt.gz".into()
+}
+fn d_max_fetch() -> usize {
+    30
+}
+fn d_max_tiles() -> usize {
+    40
+}
 fn d_band() -> f64 {
     5800.0
 }
@@ -523,6 +549,19 @@ impl Config {
         }
         if !(0.0..=200.0).contains(&self.terrain.margin_km) {
             bail!("terrain.margin_km must be 0 to 200");
+        }
+        let src = &self.terrain.source;
+        if !(src.starts_with("https://") || src.starts_with("http://")) || !src.contains("{name}") {
+            bail!(
+                "terrain.source must be an http(s) URL with {{name}} in it, like {}",
+                d_source()
+            );
+        }
+        if self.terrain.max_fetch == 0 {
+            bail!("terrain.max_fetch must be at least 1");
+        }
+        if self.terrain.max_tiles == 0 {
+            bail!("terrain.max_tiles must be at least 1");
         }
         self.radio.check()?;
         for r in &self.regions {
@@ -597,6 +636,14 @@ fresh_s = 960      # link data older than this is stale; a few poll or crawl rou
 share = true        # offer tiles imported here to every other site over the mesh
 fetch_shared = true # take tiles other sites shared, when they cover this mesh
 margin_km = 20      # how far around the sites and candidates terrain is wanted
+# Downloading tiles: run `terrain fetch` by hand, or turn fetch on at one site with
+# internet to fetch missing tiles every few hours. Either way they then go to every
+# other site over the mesh. The default source is the free Mapzen terrain tiles on AWS
+# (SRTM-format .hgt.gz; credit the USGS and the other sources they name).
+fetch = false
+source = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{dir}/{name}.hgt.gz"
+max_fetch = 30      # most tiles fetched in one go
+max_tiles = 40      # the scheduled fetch stops if the mesh needs more than this
 
 # What the predictions assume. Calibration against the measured links corrects for
 # what's wrong here on average, but per-site values make each link's prediction better.

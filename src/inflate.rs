@@ -172,6 +172,9 @@ fn dynamic(b: &mut Bits) -> Result<(Huffman, Huffman)> {
     ))
 }
 
+/// Far more blocks than any real tile has; a stream of tiny blocks is only there to waste time.
+const MAX_BLOCKS: usize = 100_000;
+
 /// Decode raw DEFLATE data, refusing to grow past `max` bytes.
 pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>> {
     let mut b = Bits {
@@ -180,7 +183,8 @@ pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>> {
         bit: 0,
     };
     let mut out = vec![];
-    loop {
+    let mut fixed_codes = None;
+    for _ in 0..MAX_BLOCKS {
         let last = b.get(1)? == 1;
         match b.get(2)? {
             0 => {
@@ -204,8 +208,8 @@ pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>> {
                 }
             }
             1 => {
-                let (lit, dist) = fixed();
-                codes(&mut b, &mut out, &lit, &dist, max)?;
+                let (lit, dist) = fixed_codes.get_or_insert_with(fixed);
+                codes(&mut b, &mut out, lit, dist, max)?;
             }
             2 => {
                 let (lit, dist) = dynamic(&mut b)?;
@@ -217,6 +221,7 @@ pub fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>> {
             return Ok(out);
         }
     }
+    bail!("compressed data has more than {MAX_BLOCKS} blocks")
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -306,5 +311,13 @@ mod tests {
         bad[n - 8] ^= 1;
         assert!(gunzip(&bad, 1000).is_err(), "CRC mismatch");
         assert!(gunzip(b"plain text, not gzip", 1000).is_err());
+    }
+
+    #[test]
+    fn endless_empty_blocks_are_refused() {
+        let empty = [0x00, 0x00, 0x00, 0xff, 0xff];
+        let raw = empty.repeat(MAX_BLOCKS + 1);
+        let e = inflate(&raw, 10).unwrap_err();
+        assert!(e.to_string().contains("blocks"), "{e}");
     }
 }

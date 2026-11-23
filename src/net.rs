@@ -49,6 +49,8 @@ pub struct Net {
     pub services: Vec<Placed>,
     /// sites carrying the replicated chat (app 02)
     pub replicas: BTreeSet<String>,
+    /// -ln of each working link's delivery ratio, for most-reliable routes
+    pub weights: crate::paths::Weights,
 }
 
 impl Net {
@@ -75,6 +77,7 @@ impl Net {
                 svc,
             })
             .collect();
+        let weights = crate::paths::weights(&pairs);
         let replicas = crate::replicas::sites(conn, now)?
             .intersection(&sites)
             .cloned()
@@ -89,6 +92,7 @@ impl Net {
             pos,
             services,
             replicas,
+            weights,
         })
     }
 
@@ -101,7 +105,7 @@ impl Net {
 /// Each node's latest reported position in the last week. Polls come from other
 /// stations, so anything outside the usual ranges is ignored, and so is a position far
 /// from all the others, which is usually a sign slip that would stretch every map.
-fn positions(conn: &Connection, now: i64) -> Result<BTreeMap<String, Pos>> {
+pub fn positions(conn: &Connection, now: i64) -> Result<BTreeMap<String, Pos>> {
     let mut st = conn.prepare(
         "SELECT node, lat, lon FROM polls
          WHERE ok = 1 AND ts > ?1 AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY ts",
@@ -128,8 +132,26 @@ fn positions(conn: &Connection, now: i64) -> Result<BTreeMap<String, Pos>> {
     Ok(out)
 }
 
+/// Other stations' text, capped, without control characters that could act on a terminal
+/// or invisible ones that could make one name look like another.
 fn short(s: &str) -> String {
-    s.chars().take(MAX_TEXT).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !invisible(*c))
+        .take(MAX_TEXT)
+        .collect()
+}
+
+/// Zero-width, text-direction and tag characters.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// Every service advertised in the last week, once per link.
@@ -280,7 +302,7 @@ pub mod tests {
             {"host": "tst-cuesta", "name": "Winlink Gateway", "link": "http://tst-cuesta.local.mesh:8080/", "protocol": "tcp"},
             {"host": "10.1.0.5", "name": "Paso Camera", "link": "http://tst-paso.local.mesh/cam", "protocol": "tcp"},
             {"host": "tst-shack", "name": "Chat Server", "link": "http://tst-shack.local.mesh:8080/", "protocol": "tcp"},
-            {"host": "tst-pi", "name": "Wiki", "link": "http://tst-pi.local.mesh/", "protocol": "tcp"},
+            {"host": "tst-pi", "name": "Wi\u{7}k\u{1b}i", "link": "http://tst-pi.local.mesh/", "protocol": "tcp"},
             {"host": "tst-lopez", "name": "", "link": "http://tst-lopez.local.mesh/", "protocol": "tcp"},
             {"name": "broken entry"}
         ])
@@ -370,6 +392,15 @@ pub mod tests {
                 lon: -120.2
             }
         );
+    }
+
+    #[test]
+    fn other_stations_text_loses_control_and_invisible_characters() {
+        assert_eq!(short("Wi\u{1b}[2Jki"), "Wi[2Jki");
+        assert_eq!(short("Chat\u{202e}revres"), "Chatrevres");
+        assert_eq!(short("a\u{200b}b"), "ab");
+        assert_eq!(short("a\u{061c}b\u{206a}c\u{e0041}d"), "abcd");
+        assert_eq!(short(&"x".repeat(500)).len(), MAX_TEXT);
     }
 
     #[test]
