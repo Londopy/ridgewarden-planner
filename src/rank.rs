@@ -20,6 +20,14 @@ pub struct Predictor<'a> {
     pub cal: &'a Calibration,
 }
 
+impl<'a> Predictor<'a> {
+    /// None until there is some terrain to predict with.
+    pub fn new(terrain: &'a Terrain, cfg: &'a Config, cal: &'a Calibration) -> Option<Self> {
+        let any = terrain.list().is_ok_and(|t| !t.is_empty());
+        any.then_some(Self { terrain, cfg, cal })
+    }
+}
+
 /// A proposed link from a candidate to an existing site.
 pub struct CandLink {
     pub site: String,

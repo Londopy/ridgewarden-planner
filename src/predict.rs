@@ -134,6 +134,28 @@ pub struct Correction {
     pub samples: usize,
 }
 
+impl Correction {
+    /// "ITM was typically 7.2 dB too optimistic over 6 links, give or take 3.1 dB"
+    pub fn words(&self) -> String {
+        format!(
+            "ITM was typically {:.1} dB {} over {} link{}{}{}",
+            self.db.abs(),
+            if self.db < 0.0 {
+                "too optimistic"
+            } else {
+                "too pessimistic"
+            },
+            self.links,
+            if self.links == 1 { "" } else { "s" },
+            self.sd
+                .map_or(String::new(), |sd| format!(", give or take {sd:.1} dB")),
+            self.region
+                .as_ref()
+                .map_or(String::new(), |r| format!(" in {r}"))
+        )
+    }
+}
+
 /// How much calibration shrinks the error, each link predicted from the others only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loo {

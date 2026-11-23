@@ -1,4 +1,5 @@
-//! The printable report: the mesh as it is, what one failure would cut off, how far the
+//! The report, as a PDF and as plain text from the same content: the mesh as it is, what
+//! one failure would cut off, how many link failures it takes to cut each site off, how far the
 //! predictions are off, and the candidate sites ranked. Plain numbers for a grant writer.
 
 use std::collections::BTreeSet;
@@ -10,7 +11,8 @@ use crate::View;
 use crate::config::Config;
 use crate::impact::{self, Scenario, list};
 use crate::pdf::{self, Page, Writer};
-use crate::rank::{Ranked, Spofs};
+use crate::rank::{Predictor, Ranked, Spofs};
+use crate::terrain::Terrain;
 
 /// Sites and links drawn in a box on the current page.
 fn map(w: &mut Writer, v: &View, cfg: &Config) {
@@ -75,10 +77,21 @@ fn map(w: &mut Writer, v: &View, cfg: &Config) {
     );
 }
 
-fn candidate(w: &mut Writer, cfg: &Config, i: usize, r: &Ranked) {
+/// One piece of the report; the PDF and the text each lay these out their own way.
+pub enum Block {
+    Title(String),
+    Heading(String),
+    /// a candidate's name
+    Item(String),
+    Para(String),
+    /// details in smaller print
+    Small(String),
+    Map,
+}
+
+fn candidate(out: &mut Vec<Block>, cfg: &Config, i: usize, r: &Ranked) {
     let l = |n: &str| cfg.label(n);
-    w.room(60.0);
-    w.para(&format!("{}. {}", i + 1, r.cand.name), 11.0, true);
+    out.push(Block::Item(format!("{}. {}", i + 1, r.cand.name)));
     let mut facts = vec![format!("{:.4}, {:.4}", r.cand.lat, r.cand.lon)];
     facts.extend(r.cand.access.map(|a| a.word().to_string()));
     facts.extend(r.cand.power.map(|p| p.word().to_string()));
@@ -86,26 +99,18 @@ fn candidate(w: &mut Writer, cfg: &Config, i: usize, r: &Ranked) {
     if !r.cand.owner.is_empty() {
         facts.push(format!("owner {}", r.cand.owner));
     }
-    w.para(&facts.join("; "), 9.0, false);
+    out.push(Block::Small(facts.join("; ")));
     let names = |s: &BTreeSet<String>| list(&s.iter().map(|n| l(n)).collect::<Vec<_>>());
-    w.para(
-        &if r.protected.is_empty() {
-            "Protects no site from a single failure.".to_string()
-        } else {
-            format!("Protects {} from any single failure.", names(&r.protected))
-        },
-        10.0,
-        false,
-    );
-    w.para(
-        &format!(
-            "Removes {} single point{} of failure.",
-            r.removed(),
-            if r.removed() == 1 { "" } else { "s" }
-        ),
-        10.0,
-        false,
-    );
+    out.push(Block::Para(if r.protected.is_empty() {
+        "Protects no site from a single failure.".to_string()
+    } else {
+        format!("Protects {} from any single failure.", names(&r.protected))
+    }));
+    out.push(Block::Para(format!(
+        "Removes {} single point{} of failure.",
+        r.removed(),
+        if r.removed() == 1 { "" } else { "s" }
+    )));
     for link in &r.links {
         let km = link
             .km
@@ -123,31 +128,80 @@ fn candidate(w: &mut Writer, cfg: &Config, i: usize, r: &Ranked) {
             ),
             None => "no terrain prediction".into(),
         };
-        w.para(
-            &format!("Link to {}: {km}; {pred}.", l(&link.site)),
-            9.0,
-            false,
-        );
+        out.push(Block::Small(format!(
+            "Link to {}: {km}; {pred}.",
+            l(&link.site)
+        )));
     }
 }
 
-/// The whole report as a PDF file.
-pub fn build(v: &View, cfg: &Config, ranked: &[Ranked]) -> Vec<u8> {
+fn resilience(out: &mut Vec<Block>, v: &View, cfg: &Config) {
+    let l = |n: &str| cfg.label(n);
+    let r = crate::resilience::resilience(&v.net);
+    out.push(Block::Heading(
+        "How many link failures cut each site off".into(),
+    ));
+    out.push(Block::Para(r.summary(&l)));
+    out.push(Block::Small(
+        "Independent paths share no link, but they may pass through the same site; site \
+         failures are in the single points of failure above. A route's percentage is the \
+         chance a packet gets through end to end, counting a link with no quality reading as \
+         90% and none as less than 1%. One smallest cut is listed per site, so another pair \
+         may cut the same site off too."
+            .into(),
+    ));
+    let Some(from) = &r.from else {
+        out.push(Block::Para(
+            "This site's node isn't known yet, so there are no per-site numbers.".into(),
+        ));
+        return;
+    };
+    for (cut, lost) in &r.pairs {
+        let links: Vec<String> = cut
+            .iter()
+            .map(|(a, b)| format!("{} - {}", l(a), l(b)))
+            .collect();
+        let sites: Vec<String> = lost.iter().map(|n| l(n)).collect();
+        out.push(Block::Para(format!(
+            "Losing both {} cuts {} off from {}, though neither alone does.",
+            list(&links),
+            list(&sites),
+            l(from)
+        )));
+    }
+    for s in &r.sites {
+        let route = match &s.route {
+            Some(rt) => format!(
+                "most reliable route {:.0}% end to end over {} hop{} ({})",
+                rt.quality * 100.0,
+                rt.hops(),
+                if rt.hops() == 1 { "" } else { "s" },
+                rt.via.iter().map(|n| l(n)).collect::<Vec<_>>().join(", ")
+            ),
+            None => "not reachable now".into(),
+        };
+        out.push(Block::Small(format!(
+            "{}: {} independent path{} from {}; {route}.",
+            l(&s.site),
+            s.paths,
+            if s.paths == 1 { "" } else { "s" },
+            l(from)
+        )));
+    }
+}
+
+/// The report's content.
+pub fn blocks(v: &View, cfg: &Config, ranked: &[Ranked]) -> Vec<Block> {
     let net = &v.net;
     let l = |n: &str| cfg.label(n);
-    let mut w = Writer::default();
-    w.para("Mesh plan", 20.0, true);
-    w.para(
-        &format!(
-            "Generated {} by ridgewarden-planner from the live mesh, judged from {}.",
-            short_time(net.now),
-            net.anchor()
-                .map(l)
-                .unwrap_or_else(|| "the largest part of the mesh".into())
-        ),
-        9.0,
-        false,
-    );
+    let mut w: Vec<Block> = vec![Block::Title("Mesh plan".into())];
+    w.push(Block::Small(format!(
+        "Generated {} by ridgewarden-planner from the live mesh, judged from {}.",
+        short_time(net.now),
+        net.anchor()
+            .map(l)
+            .unwrap_or_else(|| "the largest part of the mesh".into())
+    )));
     let up = net
         .pairs
         .iter()
@@ -155,32 +209,28 @@ pub fn build(v: &View, cfg: &Config, ranked: &[Ranked]) -> Vec<u8> {
         .count();
     let spofs = Spofs::of(&net.topo.graph, None);
     let exposed = spofs.exposed();
-    w.heading("The mesh now");
-    w.para(
-        &format!(
-            "{} sites and {} links, {up} of them up now. {} sites and {} links are single \
+    w.push(Block::Heading("The mesh now".into()));
+    w.push(Block::Para(format!(
+        "{} sites and {} links, {up} of them up now. {} sites and {} links are single \
              points of failure. {} of the {} sites could be cut off by one failure{}.",
-            net.sites.len(),
-            net.pairs.len(),
-            spofs.sites.len(),
-            spofs.links.len(),
-            exposed.len(),
-            net.sites.len(),
-            if exposed.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    ": {}",
-                    list(&exposed.iter().map(|n| l(n)).collect::<Vec<_>>())
-                )
-            }
-        ),
-        10.0,
-        false,
-    );
-    map(&mut w, v, cfg);
+        net.sites.len(),
+        net.pairs.len(),
+        spofs.sites.len(),
+        spofs.links.len(),
+        exposed.len(),
+        net.sites.len(),
+        if exposed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                list(&exposed.iter().map(|n| l(n)).collect::<Vec<_>>())
+            )
+        }
+    )));
+    w.push(Block::Map);
 
-    w.heading("Single points of failure");
+    w.push(Block::Heading("Single points of failure".into()));
     let scenarios: Vec<Scenario> = net
         .topo
         .aps
@@ -194,78 +244,143 @@ pub fn build(v: &View, cfg: &Config, ranked: &[Ranked]) -> Vec<u8> {
         )
         .collect();
     if scenarios.is_empty() {
-        w.para(
-            "No single site or link failure would cut anyone off.",
-            10.0,
-            false,
-        );
+        w.push(Block::Para(
+            "No single site or link failure would cut anyone off.".into(),
+        ));
     }
     for sc in &scenarios {
         let s = impact::impact(net, sc).sentences(sc, &l).join(" ");
-        w.para(&s, 10.0, false);
+        w.push(Block::Para(s));
     }
 
-    w.heading("Predictions against measurements");
+    resilience(&mut w, v, cfg);
+
+    w.push(Block::Heading("Predictions against measurements".into()));
     match (&v.cal.mesh, &v.cal.loo) {
         (Some(c), loo) => {
-            w.para(
-                &format!(
-                    "Terrain predictions (ITM, Longley-Rice) for {} measured links were {:.1} dB {} \
-                     typically{}, over {} signal readings.",
-                    c.links,
-                    c.db.abs(),
-                    if c.db < 0.0 { "too optimistic" } else { "too pessimistic" },
-                    c.sd.map_or(String::new(), |sd| format!(
-                        ", give or take {sd:.1} dB from link to link"
-                    )),
-                    c.samples
-                ),
-                10.0,
-                false,
-            );
+            w.push(Block::Para(format!(
+                "Terrain predictions (ITM, Longley-Rice) against the measured links: {}, over {} signal readings.",
+                c.words(),
+                c.samples
+            )));
             if let Some(loo) = loo {
-                w.para(&loo.words(), 10.0, false);
+                w.push(Block::Para(loo.words()));
             }
         }
-        (None, _) => w.para(
-            "No measured link has terrain coverage yet, so predictions are not calibrated.",
-            10.0,
-            false,
-        ),
+        (None, _) => w.push(Block::Para(
+            "No measured link has terrain coverage yet, so predictions are not calibrated.".into(),
+        )),
     }
     for lc in &v.cal.links {
-        w.para(
-            &format!(
-                "{} - {}: {:.1} km, {}; measured {:.0} dB {} the prediction.",
-                l(&lc.a),
-                l(&lc.b),
-                lc.pred.km,
-                lc.pred.mode_word(),
-                lc.residual.abs(),
-                if lc.residual < 0.0 { "below" } else { "above" }
-            ),
-            9.0,
-            false,
-        );
+        w.push(Block::Small(format!(
+            "{} - {}: {:.1} km, {}; measured {:.0} dB {} the prediction.",
+            l(&lc.a),
+            l(&lc.b),
+            lc.pred.km,
+            lc.pred.mode_word(),
+            lc.residual.abs(),
+            if lc.residual < 0.0 { "below" } else { "above" }
+        )));
     }
 
-    w.heading("Candidate sites");
+    w.push(Block::Heading("Candidate sites".into()));
     if ranked.is_empty() {
-        w.para("No candidate sites are configured.", 10.0, false);
+        w.push(Block::Para("No candidate sites are configured.".into()));
     }
     for (i, r) in ranked.iter().enumerate() {
         candidate(&mut w, cfg, i, r);
     }
-    w.heading("Limits");
-    w.para(
+    w.push(Block::Heading("Limits".into()));
+    w.push(Block::Small(
         "Links with no fresh data are assumed up. Links between sites nobody polls are \
          invisible. Predictions use the configured transmit power, antenna gains and heights, \
          and terrain tiles that include trees and buildings; calibration corrects them on \
-         average, and the spread says how far a single link may still be off.",
-        9.0,
-        false,
-    );
+         average, and the spread says how far a single link may still be off."
+            .into(),
+    ));
+    w
+}
+
+/// The configured candidates ranked, with predictions when there is terrain.
+pub fn ranked(v: &View, cfg: &Config, terrain: &Terrain) -> Vec<Ranked> {
+    let pred = Predictor::new(terrain, cfg, &v.cal);
+    crate::rank::rank(
+        &v.net,
+        cfg.candidates.iter().map(|c| (c.clone(), false)).collect(),
+        pred.as_ref(),
+    )
+}
+
+/// The report as a PDF file.
+pub fn pdf(v: &View, cfg: &Config, ranked: &[Ranked]) -> Vec<u8> {
+    let mut w = Writer::default();
+    for b in blocks(v, cfg, ranked) {
+        match b {
+            Block::Title(t) => w.para(&t, 20.0, true),
+            Block::Heading(t) => w.heading(&t),
+            Block::Item(t) => {
+                w.room(60.0);
+                w.para(&t, 11.0, true);
+            }
+            Block::Para(t) => w.para(&t, 10.0, false),
+            Block::Small(t) => w.para(&t, 9.0, false),
+            Block::Map => map(&mut w, v, cfg),
+        }
+    }
     w.finish("Mesh plan")
+}
+
+const WIDTH: usize = 78;
+
+/// Words wrapped to `width` columns, each line starting with `indent`.
+fn wrap(out: &mut String, text: &str, indent: &str, width: usize) {
+    let mut line = String::from(indent);
+    for word in text.split_whitespace() {
+        if line.len() > indent.len() && line.len() + 1 + word.len() > width {
+            out.push_str(line.trim_end());
+            out.push('\n');
+            line = String::from(indent);
+        }
+        if line.len() > indent.len() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if line.len() > indent.len() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+/// The report as plain text, for a terminal, an email or a printer with no PDF reader.
+pub fn text(v: &View, cfg: &Config, ranked: &[Ranked]) -> String {
+    let mut out = String::new();
+    for b in blocks(v, cfg, ranked) {
+        match b {
+            Block::Title(t) => {
+                out.push_str(&t.to_uppercase());
+                out.push('\n');
+            }
+            Block::Heading(t) => {
+                out.push('\n');
+                out.push_str(&t.to_uppercase());
+                out.push_str("\n\n");
+            }
+            Block::Item(t) => {
+                out.push('\n');
+                wrap(&mut out, &t, "", WIDTH);
+            }
+            Block::Para(t) => {
+                wrap(&mut out, &t, "", WIDTH);
+                out.push('\n');
+            }
+            Block::Small(t) => wrap(&mut out, &t, "  ", WIDTH),
+            Block::Map => {
+                out.push_str("(The map is in the PDF report and on the Network page.)\n\n");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -296,11 +411,32 @@ mod tests {
             )],
             None,
         );
-        let s = crate::pdf::tests::check(&build(&v, &cfg, &ranked));
+        let s = crate::pdf::tests::check(&pdf(&v, &cfg, &ranked));
         assert!(s.contains("(Mesh plan) Tj"));
         assert!(s.contains("Losing tst-cuesta cuts tst-lopez off from tst-shack."));
         assert!(s.contains("(1. Hill) Tj"));
         assert!(s.contains("not calibrated"));
         assert!(s.contains(" c f"), "the map draws the sites");
+    }
+
+    #[test]
+    fn text_report_has_the_same_findings_within_78_columns() {
+        let cfg: Config = toml::from_str(EXAMPLE).unwrap();
+        let v = View {
+            net: demo_net(),
+            measured: vec![],
+            cal: Calibration::default(),
+        };
+        let t = text(&v, &cfg, &[]);
+        assert!(t.starts_with("MESH PLAN\n"));
+        assert!(t.contains("\nSINGLE POINTS OF FAILURE\n"));
+        assert!(t.contains("\nHOW MANY LINK FAILURES CUT EACH SITE OFF\n"));
+        assert!(t.contains("One link failure can split the mesh."));
+        // sentences wrap, so look for them with the line breaks taken out
+        let flat = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Losing tst-cuesta cuts tst-lopez off from tst-shack."));
+        assert!(flat.contains("tst-lopez: 1 independent path from tst-shack;"));
+        assert!(t.lines().all(|l| l.len() <= WIDTH), "wrapped");
+        assert!(t.contains("No candidate sites are configured."));
     }
 }

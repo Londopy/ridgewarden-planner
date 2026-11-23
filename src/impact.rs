@@ -7,6 +7,7 @@ use ridgewarden_client::graph::{Edge, Graph, edge};
 use ridgewarden_client::util::norm_node;
 
 use crate::net::{Net, Placed};
+use crate::paths::{Route, routes};
 
 /// Sites and links taken out.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,6 +117,47 @@ pub struct Impact {
     pub services: Vec<(Placed, Reach)>,
     /// sites carrying the replicated chat that can be reached, before and after
     pub replicas: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    /// sites still reachable, but over a much worse route than before
+    pub degraded: Vec<Degraded>,
+}
+
+/// A site that stays reachable over a worse route.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Degraded {
+    pub site: String,
+    pub before: Route,
+    pub after: Route,
+}
+
+/// A route counts as degraded when its end-to-end delivery drops by this much (with
+/// room for rounding, so 100% to 90% counts)...
+const WORSE_BY: f64 = 0.10;
+/// ...or when it needs this many more hops, each one more radio to share airtime with.
+const MORE_HOPS: usize = 2;
+
+/// Sites `from` still reaches, whose most reliable route gets markedly worse.
+fn degraded(net: &Net, sc: &Scenario, from: &str) -> Vec<Degraded> {
+    let g = &net.topo.graph;
+    let before = routes(g, &net.weights, from, &BTreeSet::new(), &BTreeSet::new());
+    let after = routes(g, &net.weights, from, &sc.sites, &sc.links);
+    let mut out: Vec<Degraded> = after
+        .into_iter()
+        .filter(|(site, _)| site != from)
+        .filter_map(|(site, a)| {
+            let b = before.get(&site)?;
+            (b.quality - a.quality >= WORSE_BY - 1e-9 || a.hops() >= b.hops() + MORE_HOPS).then(
+                || Degraded {
+                    site,
+                    before: b.clone(),
+                    after: a,
+                },
+            )
+        })
+        .collect();
+    out.sort_by(|x, y| {
+        (y.before.quality - y.after.quality).total_cmp(&(x.before.quality - x.after.quality))
+    });
+    out
 }
 
 /// Who a failure separates from the main part of the mesh.
@@ -224,6 +266,7 @@ pub fn impact(net: &Net, sc: &Scenario) -> Impact {
         here_down,
         split: cut.split,
         replicas,
+        degraded: from.map_or_else(Vec::new, |f| degraded(net, sc, f)),
         lost,
         islands: cut.islands,
         already: cut.already,
@@ -328,6 +371,34 @@ impl Impact {
                     names(after)
                 )
             });
+        }
+        if !self.degraded.is_empty() {
+            let each: Vec<String> = self
+                .degraded
+                .iter()
+                .map(|d| {
+                    let hops = if d.after.hops() != d.before.hops() {
+                        format!(", {} to {} hops", d.before.hops(), d.after.hops())
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} ({:.0}% to {:.0}% end to end{hops})",
+                        label(&d.site),
+                        d.before.quality * 100.0,
+                        d.after.quality * 100.0
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "{} over a worse route: {}.",
+                if each.len() == 1 {
+                    "1 site stays reachable but".to_string()
+                } else {
+                    format!("{} sites stay reachable but", each.len())
+                },
+                list(&each)
+            ));
         }
         if !self.already.is_empty() {
             out.push(format!(
@@ -580,6 +651,55 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("replicated")),
             "no copy lost, nothing to say"
+        );
+    }
+
+    #[test]
+    fn a_site_reached_over_a_much_worse_route_is_reported() {
+        // here - far is a strong direct link; the only other way is two poor hops via mid
+        let mut l = crate::net::tests::fake();
+        let links = |n: &str| -> serde_json::Value {
+            let q = |a: &str, b: &str| match (a, b) {
+                ("tst-here", "tst-far") | ("tst-far", "tst-here") => 95.0,
+                _ => 70.0,
+            };
+            let nbs: Vec<serde_json::Value> = ["tst-here", "tst-mid", "tst-far"]
+                .iter()
+                .filter(|x| **x != n)
+                .map(|x| serde_json::json!({"neighbor": x, "type": "RF", "snr": 20.0, "quality": q(n, x)}))
+                .collect();
+            serde_json::json!({"node": n, "ok": true, "links": nbs})
+        };
+        for t in [NOW - 10 * MIN, NOW - 5 * MIN] {
+            for n in ["tst-here", "tst-mid", "tst-far"] {
+                l.add("node.poll", links(n), t);
+            }
+        }
+        let net = Net::build(&l.conn, NOW, 20 * MIN, "tst-here", &BTreeMap::new()).unwrap();
+        let sc = Scenario::from_query(&q(&[("link", "tst-here|tst-far")]), &net);
+        let i = impact(&net, &sc);
+        assert!(i.lost.is_empty());
+        assert_eq!(i.degraded.len(), 1);
+        let d = &i.degraded[0];
+        assert_eq!(d.site, "tst-far");
+        assert!((d.before.quality - 0.95).abs() < 1e-9);
+        assert!((d.after.quality - 0.49).abs() < 1e-9, "0.7 x 0.7");
+        assert_eq!(d.after.via, vec!["tst-here", "tst-mid", "tst-far"]);
+        assert!(
+            i.sentences(&sc, &id).contains(
+                &"1 site stays reachable but over a worse route: tst-far (95% to 49% end to end, 1 to 2 hops)."
+                    .to_string()
+            ),
+            "{:?}",
+            i.sentences(&sc, &id)
+        );
+        // losing the poor here - mid link changes nothing that matters
+        let sc = Scenario::from_query(&q(&[("link", "tst-here|tst-mid")]), &net);
+        assert!(
+            impact(&net, &sc)
+                .degraded
+                .iter()
+                .all(|d| d.site != "tst-far")
         );
     }
 

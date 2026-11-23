@@ -20,7 +20,6 @@ use crate::config::{Access, Candidate, Lease, MAX_NAME, Power};
 use crate::impact::{self, Impact, Reach, Scenario, list};
 use crate::map::Map;
 use crate::net::{Net, Pos};
-use crate::predict::Correction;
 use crate::rank::{self, Filter, Predictor, Ranked};
 use crate::record::{self, Measured};
 use crate::terrain::tile_name;
@@ -35,6 +34,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/links", get(links_page))
         .route("/terrain", get(terrain_page))
         .route("/report.pdf", get(report_pdf))
+        .route("/report.txt", get(report_txt))
+        .route("/resilience", get(resilience_page))
         .route("/export.geojson", get(geojson))
         .route("/api/whatif", get(whatif_json))
         .route("/healthz", get(|| async { "ok" }))
@@ -77,6 +78,7 @@ fn page(app: &App, here: &str, active: &str, title: &str, body: &str) -> Html<St
             ("/candidates", "Candidates"),
             ("/hilltops", "Hilltops"),
             ("/links", "Links"),
+            ("/resilience", "Resilience"),
             ("/terrain", "Terrain"),
         ],
         active,
@@ -199,33 +201,6 @@ fn map_html(
 }
 
 /// Predictions are possible once any terrain is on disk.
-fn predictor<'a>(app: &'a App, v: &'a View) -> Option<Predictor<'a>> {
-    let any = app.terrain.list().is_ok_and(|t| !t.is_empty());
-    any.then_some(Predictor {
-        terrain: &app.terrain,
-        cfg: &app.cfg,
-        cal: &v.cal,
-    })
-}
-
-fn correction_words(c: &Correction) -> String {
-    format!(
-        "ITM was typically {:.1} dB {} over {} link{}{}{}",
-        c.db.abs(),
-        if c.db < 0.0 {
-            "too optimistic"
-        } else {
-            "too pessimistic"
-        },
-        c.links,
-        if c.links == 1 { "" } else { "s" },
-        c.sd.map_or(String::new(), |sd| format!(", give or take {sd:.1} dB")),
-        c.region
-            .as_ref()
-            .map_or(String::new(), |r| format!(" in {r}"))
-    )
-}
-
 async fn network_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail> {
     let here = app.here().await;
     let v = crate::view(&app, &here).await?;
@@ -306,7 +281,7 @@ async fn network_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail>
             let _ = write!(
                 b,
                 "<p>{}. <a href=\"/links\">Each link</a></p>",
-                esc(&correction_words(c))
+                esc(&c.words())
             );
         }
         None => b.push_str(
@@ -318,7 +293,7 @@ async fn network_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail>
         "<h2>Export</h2><p><a href=\"/export.geojson\">Download GeoJSON</a> of the sites, links and \
          configured candidates, for QGIS, uMap or any other map tool. Sites and links without a \
          position are included with an empty geometry.</p>\
-         <p><a href=\"/report.pdf\">Download the PDF report</a>: the mesh, its single points of \
+         <p><a href=\"/report.pdf\">Download the PDF report</a> (or <a href=\"/report.txt\">as plain text</a>): the mesh, its single points of \
          failure, prediction accuracy and the candidates ranked, for a grant application or a \
          meeting.</p>",
     );
@@ -465,6 +440,11 @@ async fn whatif_json(State(app): State<Arc<App>>, Query(q): Q) -> Result<Json<Va
         "services": i.services.iter().map(|(p, r)| json!({
             "name": p.svc.name, "link": p.svc.link, "site": p.site,
             "reachable": *r == Reach::Reachable, "why": r.word(),
+        })).collect::<Vec<_>>(),
+        "degraded": i.degraded.iter().map(|d| json!({
+            "site": d.site,
+            "quality_before": d.before.quality, "quality_after": d.after.quality,
+            "route_before": d.before.via, "route_after": d.after.via,
         })).collect::<Vec<_>>(),
         "replicated_chat": i.replicas.as_ref().map(|(before, after)| json!({
             "reachable_before": before, "reachable_after": after,
@@ -785,7 +765,7 @@ async fn candidates_page(State(app): State<Arc<App>>, Query(q): Q) -> Result<Htm
     } else {
         b.push_str("<h2>Ranked</h2>");
         let plain: Vec<Candidate> = cands.iter().map(|(c, _)| c.clone()).collect();
-        let pred = predictor(&app, &v);
+        let pred = Predictor::new(&app.terrain, &app.cfg, &v.cal);
         if pred.is_none() {
             b.push_str(
                 "<p class=\"mute small\">No terrain yet, so links are assumed to work. \
@@ -826,7 +806,7 @@ async fn hilltops_page(State(app): State<Arc<App>>, Query(q): Q) -> Result<Html<
         b.push_str(&empty);
         return Ok(page(&app, &here, "/hilltops", "Hilltops", &b));
     }
-    if predictor(&app, &v).is_none() {
+    if Predictor::new(&app.terrain, &app.cfg, &v.cal).is_none() {
         b.push_str(
             "<p class=banner>There is no terrain yet. <a href=\"/terrain\">Add terrain tiles</a> \
              covering the mesh first.</p>",
@@ -853,7 +833,7 @@ async fn hilltops_page(State(app): State<Arc<App>>, Query(q): Q) -> Result<Html<
             HILLS_TRIED,
         );
         let cands = hills::candidates(&found, &view.net, a.cfg.radio.max_link_km);
-        let pred = predictor(&a, &view);
+        let pred = Predictor::new(&a.terrain, &a.cfg, &view.cal);
         rank::rank(
             &view.net,
             cands.into_iter().map(|c| (c, false)).collect(),
@@ -915,11 +895,11 @@ fn calibration_html(app: &App, v: &View) -> String {
          and heights in the <code>[radio]</code> config, and compared with the signal level its \
          two ends measured over the last week. {}, over {} readings; that is the correction applied \
          to new paths, and the give or take is how far one link may still be off.</p>",
-        esc(&correction_words(mesh)),
+        esc(&mesh.words()),
         mesh.samples
     );
     for r in &cal.regions {
-        let _ = write!(b, "<p>{}.</p>", esc(&correction_words(r)));
+        let _ = write!(b, "<p>{}.</p>", esc(&r.words()));
     }
     match &cal.loo {
         Some(loo) => {
@@ -1034,14 +1014,17 @@ async fn terrain_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail>
     let here = app.here().await;
     let v = crate::view(&app, &here).await?;
     let have = app.terrain.list()?;
-    let need = share::needed(&app, &v.net);
-    let shared = share::shared(&app.db())?;
+    let need = share::needed(&app.cfg, &v.net.pos);
+    let shared = share::arriving(&app.db(), &app.cfg.terrain, app.can_write, |root| {
+        app.is_bad(root)
+    })?;
     let mut b = format!(
         "<h1>Terrain</h1><p>Predictions need elevation tiles covering the mesh: 1 by 1 degree \
          <code>.hgt</code> files (SRTM, or Copernicus GLO-30 converted with \
          <code>gdal_translate -of SRTMHGT -outsize 3601 3601</code>), named for their south-west corner like \
-         <code>N35W121.hgt</code>, gzipped or not. Import them at any one site with \
-         <code>ridgewarden-planner terrain import FILE...</code>; {}</p>",
+         <code>N35W121.hgt</code>, gzipped or not. At any one site with internet, \
+         <code>ridgewarden-planner terrain fetch</code> downloads the missing ones, and \
+         <code>terrain import FILE...</code> takes files you downloaded yourself; {}</p>{}",
         if app.cfg.terrain.share && app.can_write {
             "that site's core then shares them over the mesh, and every planner that needs a tile \
              fetches it, so the internet is needed only once."
@@ -1050,6 +1033,23 @@ async fn terrain_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail>
              (<code>token_file</code>)."
         } else {
             "sharing over the mesh is turned off here (<code>[terrain] share</code>)."
+        },
+        if app.cfg.terrain.fetch && need.len() > app.cfg.terrain.max_tiles {
+            format!(
+                "<p><strong>This site would download missing tiles every 6 hours, but won't \
+                 now:</strong> the mesh needs {} tiles, more than <code>[terrain] max_tiles</code> \
+                 ({}). That usually means a site reports a position far from the rest. Fix the \
+                 position, or raise <code>max_tiles</code> if the mesh really is that big.</p>",
+                need.len(),
+                app.cfg.terrain.max_tiles
+            )
+        } else if app.cfg.terrain.fetch {
+            format!(
+                "<p>This site downloads missing tiles every 6 hours from <code>{}</code>.</p>",
+                esc(&crate::fetch::display(&app.cfg.terrain.source))
+            )
+        } else {
+            String::new()
         }
     );
     b.push_str(
@@ -1106,17 +1106,7 @@ async fn report_pdf(State(app): State<Arc<App>>) -> Result<Response, Fail> {
     let v = crate::view(&app, &here).await?;
     let a = app.clone();
     let body = tokio::task::spawn_blocking(move || {
-        let pred = predictor(&a, &v);
-        let ranked = rank::rank(
-            &v.net,
-            a.cfg
-                .candidates
-                .iter()
-                .map(|c| (c.clone(), false))
-                .collect(),
-            pred.as_ref(),
-        );
-        report::build(&v, &a.cfg, &ranked)
+        report::pdf(&v, &a.cfg, &report::ranked(&v, &a.cfg, &a.terrain))
     })
     .await?;
     Ok((
@@ -1130,6 +1120,121 @@ async fn report_pdf(State(app): State<Arc<App>>) -> Result<Response, Fail> {
         body,
     )
         .into_response())
+}
+
+async fn report_txt(State(app): State<Arc<App>>) -> Result<Response, Fail> {
+    let here = app.here().await;
+    let v = crate::view(&app, &here).await?;
+    let a = app.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        report::text(&v, &a.cfg, &report::ranked(&v, &a.cfg, &a.terrain))
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+async fn resilience_page(State(app): State<Arc<App>>) -> Result<Html<String>, Fail> {
+    let here = app.here().await;
+    let v = crate::view(&app, &here).await?;
+    let net = &v.net;
+    let l = |n: &str| esc(&app.cfg.label(n));
+    let mut b = String::from(
+        "<h1>Resilience</h1><p>How many link failures it takes to cut each site off from this \
+         one: its number of independent paths, which share no link (they may pass through the \
+         same site), and the smallest set of links whose loss together does it. Site failures \
+         are covered by the single points of failure and What if. Each route is the most \
+         reliable one, weighing every link by its link quality, so its percentage is the chance \
+         a packet gets through end to end, counting a link with no quality reading as 90% and \
+         none as less than 1%. Links with no fresh data count as working.</p>",
+    );
+    if let Some(empty) = nothing_yet(&app, net) {
+        b.push_str(&empty);
+        return Ok(page(&app, &here, "/resilience", "Resilience", &b));
+    }
+    let r = crate::resilience::resilience(net);
+    let _ = write!(b, "<p><b>{}</b></p>", esc(&r.summary(&label_fn(&app))));
+    b.push_str(&partial_banner(&app, net));
+    let Some(from) = &r.from else {
+        b.push_str(
+            "<p class=mute>This site's node isn't known yet, so there are no per-site numbers.</p>",
+        );
+        return Ok(page(&app, &here, "/resilience", "Resilience", &b));
+    };
+    b.push_str("<h2>Pairs of links that cut sites off together</h2>");
+    if r.pairs.is_empty() {
+        b.push_str("<p>No two link failures together cut off a site that one alone wouldn't.</p>");
+    } else {
+        b.push_str(
+            "<p class=\"mute small\">One smallest cut is listed per site, so another pair may \
+             cut the same site off too.</p><ul class=plain>",
+        );
+        for (cut, lost) in &r.pairs {
+            let links: Vec<String> = cut
+                .iter()
+                .map(|(x, y)| format!("{} - {}", app.cfg.label(x), app.cfg.label(y)))
+                .collect();
+            let sc = cut
+                .iter()
+                .fold(Scenario::default(), |sc, e| sc.toggle_link(e));
+            let _ = write!(
+                b,
+                "<li>Losing both {} cuts {} off from {}. <a href=\"/whatif?{}\" class=small>what if</a></li>",
+                esc(&list(&links)),
+                esc(&names(&app, lost)),
+                l(from),
+                sc.query().replace('&', "&amp;")
+            );
+        }
+        b.push_str("</ul>");
+    }
+    let _ = write!(
+        b,
+        "<h2>Each site, from {}</h2><div class=wrap><table><tr><th>Site</th><th>Independent paths</th>\
+         <th>Most reliable route</th><th>Smallest cut</th></tr>",
+        l(from)
+    );
+    for s in &r.sites {
+        let route = match &s.route {
+            Some(rt) => format!(
+                "{:.0}% over {} hop{}<br><span class=\"mute small\">{}</span>",
+                rt.quality * 100.0,
+                rt.hops(),
+                if rt.hops() == 1 { "" } else { "s" },
+                esc(&rt
+                    .via
+                    .iter()
+                    .map(|n| app.cfg.label(n))
+                    .collect::<Vec<_>>()
+                    .join(", "))
+            ),
+            None => "<span class=mute>not reachable now</span>".into(),
+        };
+        let cut: Vec<String> = s
+            .cut
+            .iter()
+            .map(|(x, y)| format!("{} - {}", app.cfg.label(x), app.cfg.label(y)))
+            .collect();
+        let paths = match s.paths {
+            0 => pill(Color::Red, "0"),
+            1 => pill(Color::Yellow, "1"),
+            n => pill(Color::Green, &n.to_string()),
+        };
+        let _ = write!(
+            b,
+            "<tr><td>{}</td><td>{paths}</td><td>{route}</td><td class=small>{}</td></tr>",
+            l(&s.site),
+            esc(&list(&cut))
+        );
+    }
+    b.push_str("</table></div>");
+    Ok(page(&app, &here, "/resilience", "Resilience", &b))
 }
 
 async fn geojson(State(app): State<Arc<App>>) -> Result<Response, Fail> {
@@ -1152,6 +1257,62 @@ async fn geojson(State(app): State<Arc<App>>) -> Result<Response, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::tests::demo_net;
+
+    /// The demo mesh, with one site's name set to markup.
+    fn hostile(dir: &std::path::Path) -> Arc<App> {
+        let mut a = crate::tests::app(dir);
+        a.cfg
+            .site_names
+            .insert("tst-lopez".into(), "<i>Lopez</i> & co".into());
+        crate::tests::showing(&a, demo_net());
+        Arc::new(a)
+    }
+
+    #[tokio::test]
+    async fn the_resilience_page_escapes_site_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let Html(b) = resilience_page(State(hostile(dir.path())))
+            .await
+            .ok()
+            .unwrap();
+        assert!(b.contains("&lt;i&gt;Lopez&lt;/i&gt; &amp; co"), "{b}");
+        assert!(!b.contains("<i>Lopez"));
+    }
+
+    #[tokio::test]
+    async fn the_text_report_is_served_as_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = report_txt(State(hostile(dir.path()))).await.ok().unwrap();
+        let h = r.headers();
+        assert_eq!(h[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("<i>Lopez</i> & co"),
+            "names are left as written: {text}"
+        );
+        assert!(!text.contains("&lt;") && !text.contains("&amp;"));
+    }
+
+    #[tokio::test]
+    async fn the_terrain_page_hides_the_key_and_says_when_fetching_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::tests::app(dir.path());
+        a.cfg.terrain.fetch = true;
+        a.cfg.terrain.source = "https://u:pw@mirror.example/{name}.hgt.gz?key=SECRET".into();
+        crate::tests::showing(&a, demo_net());
+        let a = Arc::new(a);
+        let Html(b) = terrain_page(State(a.clone())).await.ok().unwrap();
+        assert!(b.contains("https://mirror.example/{name}.hgt.gz"), "{b}");
+        assert!(!b.contains("SECRET") && !b.contains("pw@"));
+        let mut a = Arc::into_inner(a).unwrap();
+        a.cfg.terrain.max_tiles = 1;
+        a.cfg.terrain.margin_km = 150.0;
+        let Html(b) = terrain_page(State(Arc::new(a))).await.ok().unwrap();
+        assert!(b.contains("won't now"), "{b}");
+    }
 
     fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
